@@ -1,0 +1,486 @@
+name: Quality & Security Scan
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Target environment name
+        required: false
+        type: string
+        default: "development"
+  pull_request:
+    branches: [development, testing, staging, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-and-sonar:
+    name: SonarQube, Dockerfile, Dependency & Secret Scan
+    environment: ${{ inputs.environment || (github.base_ref == 'master' && 'production' || github.base_ref) || 'development' }}
+    runs-on: github-runner
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      TRIVY_VERSION: "0.77.0"
+      GITLEAKS_VERSION: "8.30.1"
+      REPORT_DIR: "reports"
+      SONAR_HOST: ${{ secrets.SONAR_HOST_URL || vars.SONAR_HOST_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate SonarQube configuration & set project key
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ env.SONAR_HOST }}
+          INPUT_ENV: ${{ inputs.environment }}
+        run: |
+          mkdir -p "${REPORT_DIR}"
+          if [ -z "${SONAR_TOKEN}" ]; then
+            echo "::error::Secret SONAR_TOKEN belum dikonfigurasi di GitHub Secrets."
+            exit 1
+          fi
+          if [ -z "${SONAR_HOST_URL}" ]; then
+            echo "::error::SONAR_HOST_URL belum dikonfigurasi di GitHub Variables atau Secrets."
+            exit 1
+          fi
+
+          TARGET_ENV="${INPUT_ENV}"
+          if [ -z "${TARGET_ENV}" ]; then
+            if [ "${GITHUB_BASE_REF}" = "master" ] || [ "${GITHUB_REF_NAME}" = "master" ]; then
+              TARGET_ENV="production"
+            elif [ -n "${GITHUB_BASE_REF}" ]; then
+              TARGET_ENV="${GITHUB_BASE_REF}"
+            elif [ -n "${GITHUB_REF_NAME}" ]; then
+              TARGET_ENV="${GITHUB_REF_NAME}"
+            else
+              TARGET_ENV="development"
+            fi
+          fi
+          REPO_NAME="${GITHUB_REPOSITORY##*/}"
+          SONAR_PROJECT_KEY="${TARGET_ENV}-${REPO_NAME}"
+
+          echo "TARGET_ENV=${TARGET_ENV}" >> "$GITHUB_ENV"
+          echo "SONAR_PROJECT_KEY=${SONAR_PROJECT_KEY}" >> "$GITHUB_ENV"
+          echo "Using SonarQube project: ${SONAR_PROJECT_KEY}"
+
+      - name: Restore security CLI tools cache
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/security-bin
+          key: security-tools-${{ runner.os }}-${{ runner.arch }}-trivy-${{ env.TRIVY_VERSION }}-gitleaks-${{ env.GITLEAKS_VERSION }}
+
+      - name: Install Trivy, Gitleaks & jq
+        run: |
+          set -euo pipefail
+          BIN_DIR="${{ runner.temp }}/security-bin"
+          mkdir -p "${BIN_DIR}"
+          echo "${BIN_DIR}" >> "$GITHUB_PATH"
+
+          ARCH=$(uname -m)
+          case "${ARCH}" in
+            x86_64|amd64)
+              TRIVY_ARCH="Linux-64bit"
+              GITLEAKS_ARCH="linux_x64"
+              JQ_ARCH="jq-linux-amd64"
+              ;;
+            aarch64|arm64)
+              TRIVY_ARCH="Linux-ARM64"
+              GITLEAKS_ARCH="linux_arm64"
+              JQ_ARCH="jq-linux-arm64"
+              ;;
+            *)
+              echo "::error::Unsupported architecture: ${ARCH}"
+              exit 1
+              ;;
+          esac
+
+          if [ ! -x "${BIN_DIR}/trivy" ]; then
+            curl -sSfL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_${TRIVY_ARCH}.tar.gz" \
+              | tar -xz -C "${BIN_DIR}" trivy
+            chmod +x "${BIN_DIR}/trivy"
+          fi
+
+          if [ ! -x "${BIN_DIR}/gitleaks" ]; then
+            curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${GITLEAKS_ARCH}.tar.gz" \
+              | tar -xz -C "${BIN_DIR}" gitleaks
+            chmod +x "${BIN_DIR}/gitleaks"
+          fi
+
+          if ! command -v jq >/dev/null 2>&1 && [ ! -x "${BIN_DIR}/jq" ]; then
+            curl -sSfL "https://github.com/jqlang/jq/releases/download/jq-1.7.1/${JQ_ARCH}" -o "${BIN_DIR}/jq"
+            chmod +x "${BIN_DIR}/jq"
+          fi
+
+      - name: Secret Scanning (Gitleaks & Trivy)
+        id: secret-scan
+        run: |
+          set +e
+          gitleaks detect \
+            --source . \
+            --report-format json \
+            --report-path "${REPORT_DIR}/gitleaks-report.json" \
+            --no-banner \
+            --verbose 2>&1 | tee "${REPORT_DIR}/gitleaks-output.txt"
+          GITLEAKS_EXIT=${PIPESTATUS[0]}
+
+          trivy fs \
+            --scanners secret \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format json \
+            --output "${REPORT_DIR}/trivy-secret-report.json" \
+            .
+          trivy fs \
+            --scanners secret \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format table \
+            --output "${REPORT_DIR}/trivy-secret-table.txt" \
+            . || true
+
+          GITLEAKS_COUNT=0
+          if [ -f "${REPORT_DIR}/gitleaks-report.json" ]; then
+            GITLEAKS_COUNT=$(jq 'length' "${REPORT_DIR}/gitleaks-report.json" 2>/dev/null || echo 0)
+          fi
+          TRIVY_SECRET_COUNT=$(jq '[.Results[]?.Secrets[]?] | length' "${REPORT_DIR}/trivy-secret-report.json" 2>/dev/null || echo 0)
+
+          echo "gitleaks_exit=${GITLEAKS_EXIT}" >> "$GITHUB_OUTPUT"
+          echo "gitleaks_count=${GITLEAKS_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "trivy_secret_count=${TRIVY_SECRET_COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: Dependency Scanning (Trivy Vulnerability)
+        id: dep-scan
+        run: |
+          set +e
+          trivy fs \
+            --scanners vuln \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format json \
+            --output "${REPORT_DIR}/trivy-vuln-report.json" \
+            .
+          trivy fs \
+            --scanners vuln \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format table \
+            --output "${REPORT_DIR}/trivy-vuln-table.txt" \
+            . || true
+
+          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+          MEDIUM=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "MEDIUM")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+          LOW=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "LOW")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+
+          echo "critical=${CRITICAL}" >> "$GITHUB_OUTPUT"
+          echo "high=${HIGH}" >> "$GITHUB_OUTPUT"
+          echo "medium=${MEDIUM}" >> "$GITHUB_OUTPUT"
+          echo "low=${LOW}" >> "$GITHUB_OUTPUT"
+
+      - name: Dockerfile & IaC Scanning (Trivy Config)
+        id: dockerfile-scan
+        run: |
+          set +e
+          trivy config \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format json \
+            --output "${REPORT_DIR}/trivy-dockerfile-report.json" \
+            .
+          trivy config \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format table \
+            --output "${REPORT_DIR}/trivy-dockerfile-table.txt" \
+            . || true
+
+          CRITICAL=$(jq '[.Results[]?.Misconfigurations[]? | select(.Severity == "CRITICAL")] | length' "${REPORT_DIR}/trivy-dockerfile-report.json" 2>/dev/null || echo 0)
+          HIGH=$(jq '[.Results[]?.Misconfigurations[]? | select(.Severity == "HIGH")] | length' "${REPORT_DIR}/trivy-dockerfile-report.json" 2>/dev/null || echo 0)
+          MEDIUM=$(jq '[.Results[]?.Misconfigurations[]? | select(.Severity == "MEDIUM")] | length' "${REPORT_DIR}/trivy-dockerfile-report.json" 2>/dev/null || echo 0)
+          LOW=$(jq '[.Results[]?.Misconfigurations[]? | select(.Severity == "LOW")] | length' "${REPORT_DIR}/trivy-dockerfile-report.json" 2>/dev/null || echo 0)
+
+          echo "critical=${CRITICAL}" >> "$GITHUB_OUTPUT"
+          echo "high=${HIGH}" >> "$GITHUB_OUTPUT"
+          echo "medium=${MEDIUM}" >> "$GITHUB_OUTPUT"
+          echo "low=${LOW}" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure SonarQube project exists
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ env.SONAR_HOST }}
+        run: |
+          SONAR_URL="${SONAR_HOST_URL%/}"
+          EXISTS=$(curl -sS --user "${SONAR_TOKEN}:" \
+            "${SONAR_URL}/api/projects/search?projects=${SONAR_PROJECT_KEY}" \
+            | jq -r '.components | length // 0' 2>/dev/null || echo 0)
+          if [ "${EXISTS}" = "0" ]; then
+            echo "Creating SonarQube project: ${SONAR_PROJECT_KEY}"
+            curl -sS --fail --user "${SONAR_TOKEN}:" \
+              -X POST "${SONAR_URL}/api/projects/create" \
+              --data-urlencode "project=${SONAR_PROJECT_KEY}" \
+              --data-urlencode "name=${SONAR_PROJECT_KEY}" >/dev/null || true
+          else
+            echo "SonarQube project already exists: ${SONAR_PROJECT_KEY}"
+          fi
+
+      - name: SonarQube Code & Dockerfile Scan
+        id: sonar-scan
+        uses: SonarSource/sonarqube-scan-action@v6
+        with:
+          args: -Dsonar.projectKey=${{ env.SONAR_PROJECT_KEY }} -Dsonar.projectName=${{ env.SONAR_PROJECT_KEY }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ env.SONAR_HOST }}
+
+      - name: SonarQube Quality Gate Check
+        id: quality-gate
+        continue-on-error: true
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        with:
+          pollingTimeoutSec: 300
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ env.SONAR_HOST }}
+
+      - name: Generate Unified SonarQube & Security Report
+        if: always()
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ env.SONAR_HOST }}
+          QG_STATUS: ${{ steps.quality-gate.outputs.quality-gate-status }}
+          QG_OUTCOME: ${{ steps.quality-gate.outcome }}
+          SONAR_SCAN_OUTCOME: ${{ steps.sonar-scan.outcome }}
+          GITLEAKS_COUNT: ${{ steps.secret-scan.outputs.gitleaks_count }}
+          TRIVY_SECRET_COUNT: ${{ steps.secret-scan.outputs.trivy_secret_count }}
+          VULN_CRITICAL: ${{ steps.dep-scan.outputs.critical }}
+          VULN_HIGH: ${{ steps.dep-scan.outputs.high }}
+          VULN_MEDIUM: ${{ steps.dep-scan.outputs.medium }}
+          VULN_LOW: ${{ steps.dep-scan.outputs.low }}
+          DOCKER_CRITICAL: ${{ steps.dockerfile-scan.outputs.critical }}
+          DOCKER_HIGH: ${{ steps.dockerfile-scan.outputs.high }}
+          DOCKER_MEDIUM: ${{ steps.dockerfile-scan.outputs.medium }}
+          DOCKER_LOW: ${{ steps.dockerfile-scan.outputs.low }}
+        run: |
+          set +e
+          SONAR_URL="${SONAR_HOST_URL%/}"
+          PROJECT_KEY="${SONAR_PROJECT_KEY}"
+          DASHBOARD_URL="${SONAR_URL}/dashboard?id=${PROJECT_KEY}"
+
+          if [ -f ".scannerwork/report-task.txt" ]; then
+            REPORT_DASHBOARD=$(sed -n 's/^dashboardUrl=//p' .scannerwork/report-task.txt | head -n 1)
+            if [ -n "${REPORT_DASHBOARD}" ]; then
+              DASHBOARD_URL="${REPORT_DASHBOARD}"
+            fi
+          fi
+
+          curl -sS --fail --user "${SONAR_TOKEN}:" \
+            "${SONAR_URL}/api/qualitygates/project_status?projectKey=${PROJECT_KEY}" \
+            -o "${REPORT_DIR}/sonarqube-quality-gate.json" 2>/dev/null || true
+
+          curl -sS --fail --user "${SONAR_TOKEN}:" \
+            "${SONAR_URL}/api/measures/component?component=${PROJECT_KEY}&metricKeys=alert_status,bugs,vulnerabilities,security_hotspots,code_smells,coverage,duplicated_lines_density,ncloc" \
+            -o "${REPORT_DIR}/sonarqube-measures.json" 2>/dev/null || true
+
+          get_metric() {
+            local key="$1"
+            if [ -f "${REPORT_DIR}/sonarqube-measures.json" ]; then
+              jq -r --arg k "${key}" '.component.measures[]? | select(.metric == $k) | .value' "${REPORT_DIR}/sonarqube-measures.json" 2>/dev/null | head -n 1
+            fi
+          }
+
+          BUGS=$(get_metric "bugs"); BUGS=${BUGS:-N/A}
+          VULNS=$(get_metric "vulnerabilities"); VULNS=${VULNS:-N/A}
+          HOTSPOTS=$(get_metric "security_hotspots"); HOTSPOTS=${HOTSPOTS:-N/A}
+          SMELLS=$(get_metric "code_smells"); SMELLS=${SMELLS:-N/A}
+          COVERAGE=$(get_metric "coverage"); COVERAGE=${COVERAGE:-N/A}
+          DUPS=$(get_metric "duplicated_lines_density"); DUPS=${DUPS:-N/A}
+          NCLOC=$(get_metric "ncloc"); NCLOC=${NCLOC:-N/A}
+
+          REPORT_FILE="${REPORT_DIR}/security-sonarqube-report.md"
+          {
+            echo "# Security & Quality Scan Report"
+            echo ""
+            echo "- **Repository**: \`${GITHUB_REPOSITORY}\`"
+            echo "- **Branch / Ref**: \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+            echo "- **SonarQube Project Key**: \`${PROJECT_KEY}\`"
+            echo "- **SonarQube Dashboard**: ${DASHBOARD_URL}"
+            echo ""
+            echo "## 1. Gate Summary"
+            echo ""
+            echo "| Check | Status | Details |"
+            echo "| :--- | :--- | :--- |"
+            echo "| **SonarQube Scan** | \`${SONAR_SCAN_OUTCOME:-unknown}\` | Code + Dockerfile analysis |"
+            echo "| **SonarQube Quality Gate** | \`${QG_STATUS:-$QG_OUTCOME}\` | Outcome: \`${QG_OUTCOME:-unknown}\` |"
+            echo "| **Secret Scanning** | Gitleaks: \`${GITLEAKS_COUNT:-0}\`, Trivy: \`${TRIVY_SECRET_COUNT:-0}\` | Fails if > 0 secrets |"
+            echo "| **Dependency Scanning (Trivy)** | C: \`${VULN_CRITICAL:-0}\`, H: \`${VULN_HIGH:-0}\`, M: \`${VULN_MEDIUM:-0}\`, L: \`${VULN_LOW:-0}\` | SCA / CVEs |"
+            echo "| **Dockerfile & IaC Scan (Trivy)** | C: \`${DOCKER_CRITICAL:-0}\`, H: \`${DOCKER_HIGH:-0}\`, M: \`${DOCKER_MEDIUM:-0}\`, L: \`${DOCKER_LOW:-0}\` | Dockerfile & Compose |"
+            echo ""
+            echo "## 2. SonarQube Metrics"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Bugs** | ${BUGS} |"
+            echo "| **Vulnerabilities** | ${VULNS} |"
+            echo "| **Security Hotspots** | ${HOTSPOTS} |"
+            echo "| **Code Smells** | ${SMELLS} |"
+            echo "| **Coverage** | ${COVERAGE}% |"
+            echo "| **Duplicated Lines** | ${DUPS}% |"
+            echo "| **Lines of Code (ncloc)** | ${NCLOC} |"
+            echo ""
+
+            if [ -f "${REPORT_DIR}/sonarqube-quality-gate.json" ]; then
+              COND_ROWS=$(jq -r '.projectStatus.conditions[]? | "| `\(.metricKey)` | `\(.status)` | `\(.actualValue // "N/A")` | `\(.comparator // "") \(.errorThreshold // "N/A")` |"' "${REPORT_DIR}/sonarqube-quality-gate.json" 2>/dev/null)
+              if [ -n "${COND_ROWS}" ]; then
+                echo "### Quality Gate Conditions"
+                echo ""
+                echo "| Condition | Status | Actual | Threshold |"
+                echo "| :--- | :--- | :--- | :--- |"
+                echo "${COND_ROWS}"
+                echo ""
+              fi
+            fi
+
+            echo "## 3. Dependency Vulnerabilities (Top Critical / High)"
+            echo ""
+            VULN_ROWS=$(jq -r '
+              [.Results[]? as $r | $r.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH") |
+                "| `\($r.Target)` | `\(.VulnerabilityID)` | **\(.Severity)** | `\(.PkgName)` | `\(.InstalledVersion)` | `\(.FixedVersion // "N/A")` |"
+              ] | .[0:20] | .[]' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null)
+            if [ -n "${VULN_ROWS}" ]; then
+              echo "| Target | CVE | Severity | Package | Installed | Fixed |"
+              echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+              echo "${VULN_ROWS}"
+            else
+              echo "No CRITICAL or HIGH dependency vulnerabilities found."
+            fi
+            echo ""
+
+            echo "## 4. Dockerfile & IaC Misconfigurations"
+            echo ""
+            DOCKER_ROWS=$(jq -r '
+              [.Results[]? as $r | $r.Misconfigurations[]? |
+                "| `\($r.Target)` | `\(.ID)` | **\(.Severity)** | \(.Title | gsub("\\|"; "&#124;")) |"
+              ] | .[0:20] | .[]' "${REPORT_DIR}/trivy-dockerfile-report.json" 2>/dev/null)
+            if [ -n "${DOCKER_ROWS}" ]; then
+              echo "| Target | Rule ID | Severity | Title |"
+              echo "| :--- | :--- | :--- | :--- |"
+              echo "${DOCKER_ROWS}"
+            else
+              echo "No Dockerfile or IaC misconfigurations found."
+            fi
+            echo ""
+
+            echo "## 5. Secret Scanning Findings"
+            echo ""
+            GITLEAKS_ROWS=$(jq -r '.[]? | "| `\(.File)` | `\(.StartLine)` | `\(.RuleID)` |"' "${REPORT_DIR}/gitleaks-report.json" 2>/dev/null)
+            if [ -n "${GITLEAKS_ROWS}" ]; then
+              echo "| File | Line | Rule |"
+              echo "| :--- | :--- | :--- |"
+              echo "${GITLEAKS_ROWS}"
+            else
+              echo "No secrets detected by Gitleaks."
+            fi
+          } > "${REPORT_FILE}"
+
+          cat "${REPORT_FILE}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Security & SonarQube Report Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-sonarqube-reports-${{ env.TARGET_ENV || 'pr' }}-${{ github.run_number }}
+          path: ${{ env.REPORT_DIR }}/
+          retention-days: 30
+
+      - name: Comment Report on Pull Request
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          REPORT_PATH: ${{ env.REPORT_DIR }}/security-sonarqube-report.md
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- security-sonarqube-report -->';
+            let body = marker + '\n';
+            if (fs.existsSync(process.env.REPORT_PATH)) {
+              body += fs.readFileSync(process.env.REPORT_PATH, 'utf8');
+            } else {
+              body += '⚠️ Security & SonarQube report file was not generated. Please check the workflow logs.';
+            }
+            if (body.length > 65000) {
+              body = body.slice(0, 65000) + '\n\n...(truncated, download full report from workflow artifacts)';
+            }
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number,
+              per_page: 100
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }
+
+      - name: Enforce Quality & Security Gates
+        if: always()
+        env:
+          SONAR_SCAN_OUTCOME: ${{ steps.sonar-scan.outcome }}
+          QG_OUTCOME: ${{ steps.quality-gate.outcome }}
+          QG_STATUS: ${{ steps.quality-gate.outputs.quality-gate-status }}
+          GITLEAKS_EXIT: ${{ steps.secret-scan.outputs.gitleaks_exit }}
+          GITLEAKS_COUNT: ${{ steps.secret-scan.outputs.gitleaks_count }}
+          TRIVY_SECRET_COUNT: ${{ steps.secret-scan.outputs.trivy_secret_count }}
+          VULN_CRITICAL: ${{ steps.dep-scan.outputs.critical }}
+          VULN_HIGH: ${{ steps.dep-scan.outputs.high }}
+          DOCKER_CRITICAL: ${{ steps.dockerfile-scan.outputs.critical }}
+          DOCKER_HIGH: ${{ steps.dockerfile-scan.outputs.high }}
+          STRICT_GATE: ${{ vars.SECURITY_GATE_STRICT || 'false' }}
+        run: |
+          FAILED=0
+
+          if [ "${SONAR_SCAN_OUTCOME}" != "success" ]; then
+            echo "::error::SonarQube scan failed (outcome: ${SONAR_SCAN_OUTCOME})."
+            FAILED=1
+          fi
+
+          if [ "${QG_OUTCOME}" != "success" ] || [ "${QG_STATUS}" = "FAILED" ]; then
+            echo "::error::SonarQube Quality Gate FAILED (status: ${QG_STATUS:-ERROR})."
+            FAILED=1
+          fi
+
+          if [ "${GITLEAKS_EXIT:-0}" -ne 0 ] || [ "${GITLEAKS_COUNT:-0}" -gt 0 ] || [ "${TRIVY_SECRET_COUNT:-0}" -gt 0 ]; then
+            echo "::error::Secret Scanning detected exposed secrets (Gitleaks: ${GITLEAKS_COUNT:-0}, Trivy Secret: ${TRIVY_SECRET_COUNT:-0})."
+            FAILED=1
+          fi
+
+          if [ "${STRICT_GATE}" = "true" ]; then
+            if [ "${VULN_CRITICAL:-0}" -gt 0 ] || [ "${VULN_HIGH:-0}" -gt 0 ]; then
+              echo "::error::Dependency Scanning strict gate failed (Critical: ${VULN_CRITICAL}, High: ${VULN_HIGH})."
+              FAILED=1
+            fi
+            if [ "${DOCKER_CRITICAL:-0}" -gt 0 ] || [ "${DOCKER_HIGH:-0}" -gt 0 ]; then
+              echo "::error::Dockerfile/IaC Scanning strict gate failed (Critical: ${DOCKER_CRITICAL}, High: ${DOCKER_HIGH})."
+              FAILED=1
+            fi
+          fi
+
+          if [ "${FAILED}" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All active Quality & Security Gates PASSED."

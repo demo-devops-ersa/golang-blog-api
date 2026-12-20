@@ -14,7 +14,17 @@ env:
   ENVIRONMENT: "development"
 
 jobs:
+  quality-and-security:
+    uses: ./.github/workflows/quality-security.yaml
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      environment: ${{ env.ENVIRONMENT }}
+    secrets: inherit
+
   build-and-push:
+    needs: quality-and-security
     environment: development
     runs-on: ubuntu-latest
     permissions:
