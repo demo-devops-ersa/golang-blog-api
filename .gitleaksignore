@@ -1,0 +1,5 @@
+# False-positive curl-auth-user findings in historical commit for ${SONAR_TOKEN} env var (file removed and replaced with Bearer header auth)
+cc0acd7f921ef5aa134e58ceff75ab0c53cc69d3:.github/workflows/quality-security.yaml:curl-auth-user:214
+cc0acd7f921ef5aa134e58ceff75ab0c53cc69d3:.github/workflows/quality-security.yaml:curl-auth-user:219
+cc0acd7f921ef5aa134e58ceff75ab0c53cc69d3:.github/workflows/quality-security.yaml:curl-auth-user:277
+cc0acd7f921ef5aa134e58ceff75ab0c53cc69d3:.github/workflows/quality-security.yaml:curl-auth-user:281

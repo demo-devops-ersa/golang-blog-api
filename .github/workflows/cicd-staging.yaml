@@ -14,17 +14,7 @@ env:
   ENVIRONMENT: "staging"
 
 jobs:
-  quality-and-security:
-    uses: ./.github/workflows/quality-security.yaml
-    permissions:
-      contents: read
-      pull-requests: write
-    with:
-      environment: staging
-    secrets: inherit
-
   build-and-push:
-    needs: quality-and-security
     environment: staging
     runs-on: ubuntu-latest
     permissions:

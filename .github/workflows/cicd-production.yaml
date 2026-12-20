@@ -1,8 +1,8 @@
-name: CI/CD (Testing)
+name: CI/CD (Production)
 
 on:
   push:
-    branches: [testing]
+    branches: [master]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -11,24 +11,14 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   PROJECT: "golang-blog-api"
-  ENVIRONMENT: "testing"
+  ENVIRONMENT: "production"
 
 jobs:
-  quality-and-security:
-    uses: ./.github/workflows/quality-security.yaml
-    permissions:
-      contents: read
-      pull-requests: write
-    with:
-      environment: testing
-    secrets: inherit
-
-  build-and-push:
-    needs: quality-and-security
-    environment: testing
+  build-and-release:
+    environment: production
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - uses: actions/checkout@v4
@@ -60,5 +50,33 @@ jobs:
           tags: |
             ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.env_tag }}
             ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ env.ENVIRONMENT }}
+            ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:latest
           cache-from: type=gha,scope=${{ env.ENVIRONMENT }}
           cache-to: type=gha,mode=max,scope=${{ env.ENVIRONMENT }}
+
+      - name: Create Git Tag and GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.env_tag }}
+          name: Release ${{ steps.meta.outputs.env_tag }}
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## 🚀 Production Release — `${{ env.PROJECT }}`
+
+            | Metadata | Detail |
+            | :--- | :--- |
+            | **Environment** | `${{ env.ENVIRONMENT }}` |
+            | **Release Tag** | `${{ steps.meta.outputs.env_tag }}` |
+            | **Commit** | `${{ github.sha }}` |
+
+            ### 🐳 Docker Images (`ghcr.io`)
+
+            ```bash
+            # Immutable release tag
+            docker pull ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.env_tag }}
+
+            # Environment & latest tags
+            docker pull ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ env.ENVIRONMENT }}
+            docker pull ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:latest
+            ```

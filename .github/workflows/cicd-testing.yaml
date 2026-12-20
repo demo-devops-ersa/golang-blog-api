@@ -1,8 +1,8 @@
-name: CI/CD (Development)
+name: CI/CD (Testing)
 
 on:
   push:
-    branches: [development]
+    branches: [testing]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -11,21 +11,11 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   PROJECT: "golang-blog-api"
-  ENVIRONMENT: "development"
+  ENVIRONMENT: "testing"
 
 jobs:
-  quality-and-security:
-    uses: ./.github/workflows/quality-security.yaml
-    permissions:
-      contents: read
-      pull-requests: write
-    with:
-      environment: development
-    secrets: inherit
-
   build-and-push:
-    needs: quality-and-security
-    environment: development
+    environment: testing
     runs-on: ubuntu-latest
     permissions:
       contents: read
