@@ -20,7 +20,7 @@ jobs:
       contents: read
       pull-requests: write
     with:
-      environment: ${{ env.ENVIRONMENT }}
+      environment: production
     secrets: inherit
 
   build-and-release:
