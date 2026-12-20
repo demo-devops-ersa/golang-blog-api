@@ -15,7 +15,7 @@ env:
 
 jobs:
   build-and-release:
-    environment: ${{ env.ENVIRONMENT }}
+    environment: production
     runs-on: ubuntu-latest
     permissions:
       contents: write
