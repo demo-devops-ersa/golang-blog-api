@@ -1,0 +1,54 @@
+name: CI/CD (Staging)
+
+on:
+  push:
+    branches: [staging]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  PROJECT: "golang-blog-api"
+  ENVIRONMENT: "staging"
+
+jobs:
+  build-and-push:
+    environment: ${{ env.ENVIRONMENT }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          DDMMYY=$(date -u +%d%m%y)
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=${OWNER}/${PROJECT}" >> "$GITHUB_OUTPUT"
+          echo "env_tag=${ENVIRONMENT}-${DDMMYY}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.env_tag }}
+            ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ env.ENVIRONMENT }}
+          cache-from: type=gha,scope=${{ env.ENVIRONMENT }}
+          cache-to: type=gha,mode=max,scope=${{ env.ENVIRONMENT }}
