@@ -20,11 +20,11 @@ API tersedia di `http://localhost:8080`:
 
 ## CI/CD (GitHub Actions)
 
-Saat push ke branch `development`, `testing`, `staging`, atau `master`:
-1. Menjalankan `go vet` dan `go build`.
-2. Build & push Docker image ke `ghcr.io/<owner>/<repo>` dengan tag terpisah per environment agar tidak bentrok:
-   - `development` → `:development` dan `:vYYYY.MM.DD-<short-sha>-development`
-   - `testing` → `:testing` dan `:vYYYY.MM.DD-<short-sha>-testing`
-   - `staging` → `:staging` dan `:vYYYY.MM.DD-<short-sha>-staging`
-   - `master` (`production`) → `:latest`, `:production`, dan `:vYYYY.MM.DD-<short-sha>`
-3. Membuat Git Tag dan GitHub Release otomatis (non-`master` ditandai sebagai prerelease).
+Workflow dipisah per environment di `.github/workflows/` dan berjalan otomatis saat `push` (langsung build & push Docker image, dengan `cancel-in-progress: true`):
+
+| Branch | Environment | Workflow | Docker Image Tags (`ghcr.io/<owner>/golang-blog-api`) | GitHub Release |
+| :--- | :--- | :--- | :--- | :--- |
+| `development` | `development` | `.github/workflows/development.yaml` | `:development`, `:development-<ddmmyy>-<shortsha>` | - |
+| `testing` | `testing` | `.github/workflows/testing.yaml` | `:testing`, `:testing-<ddmmyy>-<shortsha>` | - |
+| `staging` | `staging` | `.github/workflows/staging.yaml` | `:staging`, `:staging-<ddmmyy>-<shortsha>` | - |
+| `master` | `production` | `.github/workflows/production.yaml` | `:production`, `:production-<ddmmyy>-<shortsha>`, `:latest` | `production-<ddmmyy>-<shortsha>` |
