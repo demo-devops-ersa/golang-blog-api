@@ -2,8 +2,9 @@ package main
 
 import (
 	"context"
-	"database/sql"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
@@ -13,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	_ "github.com/lib/pq"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -21,12 +21,12 @@ import (
 )
 
 type Post struct {
-	ID        int       `json:"id"`
-	Title     string    `json:"title"`
-	Slug      string    `json:"slug"`
-	Content   string    `json:"content"`
-	Author    string    `json:"author"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        int       `bson:"id" json:"id"`
+	Title     string    `bson:"title" json:"title"`
+	Slug      string    `bson:"slug" json:"slug"`
+	Content   string    `bson:"content" json:"content"`
+	Author    string    `bson:"author" json:"author"`
+	CreatedAt time.Time `bson:"created_at" json:"created_at"`
 }
 
 type Comment struct {
@@ -44,31 +44,28 @@ type PostDetailResponse struct {
 }
 
 type Server struct {
-	pg    *sql.DB
-	mongo *mongo.Database
-	log   *slog.Logger
+	mongo          *mongo.Database
+	log            *slog.Logger
+	appEnv         string
+	adminAPIKey    string
+	allowedOrigins []string
 }
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
+	cmd := "serve"
+	if len(os.Args) > 1 {
+		cmd = strings.ToLower(strings.TrimSpace(os.Args[1]))
+	}
+
 	port := getEnv("PORT", "8080")
-	pgDSN := getEnv("POSTGRES_DSN", "postgres://postgres:postgres@postgres:5432/blog?sslmode=disable")
 	mongoURI := getEnv("MONGO_URI", "mongodb://mongo:27017")
-	mongoDBName := getEnv("MONGO_DB", "blog_analytics")
-
-	pgDB, err := connectPostgres(pgDSN)
-	if err != nil {
-		logger.Error("failed to connect postgres", "error", err)
-		os.Exit(1)
-	}
-	defer pgDB.Close()
-
-	if err := initPostgresSchema(pgDB); err != nil {
-		logger.Error("failed to init postgres schema", "error", err)
-		os.Exit(1)
-	}
+	mongoDBName := getEnv("MONGO_DB", "blog")
+	appEnv := normalizeEnv(getEnv("APP_ENV", ""))
+	adminAPIKey := os.Getenv("ADMIN_API_KEY")
+	allowedOrigins := resolveAllowedOrigins(appEnv, os.Getenv("CORS_ALLOWED_ORIGINS"))
 
 	mongoClient, err := connectMongo(mongoURI)
 	if err != nil {
@@ -80,19 +77,70 @@ func main() {
 		defer cancel()
 		_ = mongoClient.Disconnect(ctx)
 	}()
+	mongoDB := mongoClient.Database(mongoDBName)
+
+	switch cmd {
+	case "migrate":
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		applied, err := runMigrations(ctx, mongoDB)
+		if err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("migration completed", "applied", applied)
+		return
+	case "seed":
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		inserted, err := runSeed(ctx, mongoDB)
+		if err != nil {
+			logger.Error("seeding failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("seeding completed", "inserted_posts", inserted)
+		return
+	case "migrate-and-seed":
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		applied, err := runMigrations(ctx, mongoDB)
+		if err != nil {
+			logger.Error("migration failed", "error", err)
+			os.Exit(1)
+		}
+		inserted, err := runSeed(ctx, mongoDB)
+		if err != nil {
+			logger.Error("seeding failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("migrate-and-seed completed", "applied", applied, "inserted_posts", inserted)
+		return
+	case "serve":
+		// Continue to start HTTP server (no auto-migration or auto-seeding)
+	default:
+		logger.Error("unknown command; use 'serve', 'migrate', 'seed', or 'migrate-and-seed'", "cmd", cmd)
+		os.Exit(1)
+	}
 
 	srv := &Server{
-		pg:    pgDB,
-		mongo: mongoClient.Database(mongoDBName),
-		log:   logger,
+		mongo:          mongoDB,
+		log:            logger,
+		appEnv:         appEnv,
+		adminAPIKey:    adminAPIKey,
+		allowedOrigins: allowedOrigins,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", srv.handleHealth)
 	mux.HandleFunc("GET /api/posts", srv.handleListPosts)
-	mux.HandleFunc("POST /api/posts", srv.handleCreatePost)
+	mux.HandleFunc("POST /api/posts", srv.requireAdmin(srv.handleCreatePost))
 	mux.HandleFunc("GET /api/posts/{id}", srv.handleGetPost)
+	mux.HandleFunc("PUT /api/posts/{id}", srv.requireAdmin(srv.handleUpdatePost))
+	mux.HandleFunc("DELETE /api/posts/{id}", srv.requireAdmin(srv.handleDeletePost))
 	mux.HandleFunc("POST /api/posts/{id}/comments", srv.handleCreateComment)
+	mux.HandleFunc("GET /api/admin/status", srv.handleAdminStatus)
+	mux.HandleFunc("POST /api/admin/migrate", srv.requireAdmin(srv.handleAdminMigrate))
+	mux.HandleFunc("POST /api/admin/seed", srv.requireAdmin(srv.handleAdminSeed))
 
 	handler := srv.corsMiddleware(srv.loggingMiddleware(mux))
 
@@ -104,8 +152,8 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("starting golang-blog-api", "port", port)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Info("starting golang-blog-api", "port", port, "env", appEnv, "mongo_db", mongoDBName, "allowed_origins", allowedOrigins)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server error", "error", err)
 			os.Exit(1)
 		}
@@ -121,47 +169,41 @@ func main() {
 	_ = httpServer.Shutdown(ctx)
 }
 
-func connectPostgres(dsn string) (*sql.DB, error) {
-	db, err := sql.Open("postgres", dsn)
-	if err != nil {
-		return nil, err
+func normalizeEnv(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "development", "dev":
+		return "dev"
+	case "testing", "test":
+		return "test"
+	case "production", "prod":
+		return "prod"
+	default:
+		return "local"
 	}
-	for i := 0; i < 10; i++ {
-		if err = db.Ping(); err == nil {
-			return db, nil
-		}
-		time.Sleep(2 * time.Second)
-	}
-	return nil, err
 }
 
-func initPostgresSchema(db *sql.DB) error {
-	query := `
-	CREATE TABLE IF NOT EXISTS posts (
-		id SERIAL PRIMARY KEY,
-		title TEXT NOT NULL,
-		slug TEXT NOT NULL UNIQUE,
-		content TEXT NOT NULL,
-		author TEXT NOT NULL DEFAULT 'Admin',
-		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-	);`
-	if _, err := db.Exec(query); err != nil {
-		return err
+func resolveAllowedOrigins(appEnv, raw string) []string {
+	if strings.TrimSpace(raw) != "" {
+		parts := strings.Split(raw, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
 	}
-
-	var count int
-	if err := db.QueryRow("SELECT COUNT(*) FROM posts").Scan(&count); err != nil {
-		return err
+	if appEnv == "dev" || appEnv == "test" {
+		return []string{
+			"https://" + appEnv + "-blog.exportweb.app",
+			"https://" + appEnv + "-cms.exportweb.app",
+			"http://localhost:3000",
+			"http://localhost:8081",
+		}
 	}
-	if count == 0 {
-		seed := `
-		INSERT INTO posts (title, slug, content, author) VALUES
-		('Getting Started with Kubernetes Observability', 'k8s-observability', 'Grafana Beyla and Alloy make eBPF-based tracing effortless across Go and Node.js services.', 'Platform Team'),
-		('Building Multi-Database Services with Go', 'multi-db-go', 'Using PostgreSQL for relational blog posts and MongoDB for high-throughput comments and page view analytics.', 'Backend Team');`
-		_, err := db.Exec(seed)
-		return err
-	}
-	return nil
+	return []string{"*"}
 }
 
 func connectMongo(uri string) (*mongo.Client, error) {
@@ -177,52 +219,135 @@ func connectMongo(uri string) (*mongo.Client, error) {
 	return client, nil
 }
 
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.adminAPIKey != "" {
+			provided := r.Header.Get("X-Admin-Key")
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(s.adminAPIKey)) != 1 {
+				writeError(w, http.StatusUnauthorized, "unauthorized: invalid or missing X-Admin-Key")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 
-	pgStatus := "ok"
-	if err := s.pg.PingContext(ctx); err != nil {
-		pgStatus = err.Error()
-	}
 	mongoStatus := "ok"
 	if err := s.mongo.Client().Ping(ctx, nil); err != nil {
 		mongoStatus = err.Error()
 	}
 
 	statusCode := http.StatusOK
-	if pgStatus != "ok" || mongoStatus != "ok" {
+	if mongoStatus != "ok" {
 		statusCode = http.StatusServiceUnavailable
 	}
 
 	writeJSON(w, statusCode, map[string]any{
-		"status":   map[bool]string{true: "healthy", false: "degraded"}[statusCode == http.StatusOK],
-		"postgres": pgStatus,
-		"mongodb":  mongoStatus,
+		"status":  map[bool]string{true: "healthy", false: "degraded"}[statusCode == http.StatusOK],
+		"env":     s.appEnv,
+		"mongodb": mongoStatus,
 	})
 }
 
-func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.pg.QueryContext(r.Context(), "SELECT id, title, slug, content, author, created_at FROM posts ORDER BY created_at DESC")
+func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
+	migrated, err := isMigrated(r.Context(), s.mongo)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer rows.Close()
+
+	var postCount int64
+	if migrated {
+		postCount, _ = s.mongo.Collection("posts").CountDocuments(r.Context(), bson.M{})
+	}
+	commentCount, _ := s.mongo.Collection("comments").CountDocuments(r.Context(), bson.M{})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"env":             s.appEnv,
+		"database":        "mongodb",
+		"migrated":        migrated,
+		"post_count":      postCount,
+		"comment_count":   commentCount,
+		"admin_key_set":   s.adminAPIKey != "",
+		"allowed_origins": s.allowedOrigins,
+	})
+}
+
+func (s *Server) handleAdminMigrate(w http.ResponseWriter, r *http.Request) {
+	applied, err := runMigrations(r.Context(), s.mongo)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":             "ok",
+		"applied_migrations": applied,
+		"message":            "MongoDB migration completed successfully",
+	})
+}
+
+func (s *Server) handleAdminSeed(w http.ResponseWriter, r *http.Request) {
+	inserted, err := runSeed(r.Context(), s.mongo)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrNotMigrated) {
+			status = http.StatusPreconditionFailed
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "ok",
+		"inserted_posts": inserted,
+		"message":        "MongoDB seeding completed successfully",
+	})
+}
+
+func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request) {
+	migrated, err := isMigrated(r.Context(), s.mongo)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !migrated {
+		writeError(w, http.StatusServiceUnavailable, "database not migrated yet: run migration via CLI or CMS admin page")
+		return
+	}
+
+	cursor, err := s.mongo.Collection("posts").Find(
+		r.Context(),
+		bson.M{},
+		options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}),
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer cursor.Close(r.Context())
 
 	posts := []Post{}
-	for rows.Next() {
-		var p Post
-		if err := rows.Scan(&p.ID, &p.Title, &p.Slug, &p.Content, &p.Author, &p.CreatedAt); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		posts = append(posts, p)
+	if err := cursor.All(r.Context(), &posts); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, posts)
 }
 
 func (s *Server) handleCreatePost(w http.ResponseWriter, r *http.Request) {
+	migrated, err := isMigrated(r.Context(), s.mongo)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !migrated {
+		writeError(w, http.StatusServiceUnavailable, "database not migrated yet: run migration via CLI or CMS admin page")
+		return
+	}
+
 	var req struct {
 		Title   string `json:"title"`
 		Content string `json:"content"`
@@ -239,19 +364,97 @@ func (s *Server) handleCreatePost(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Author) == "" {
 		req.Author = "Anonymous"
 	}
-	slug := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.Title), " ", "-")) + "-" + strconv.FormatInt(time.Now().Unix(), 10)
 
-	var p Post
-	err := s.pg.QueryRowContext(
-		r.Context(),
-		"INSERT INTO posts (title, slug, content, author) VALUES ($1, $2, $3, $4) RETURNING id, title, slug, content, author, created_at",
-		req.Title, slug, req.Content, req.Author,
-	).Scan(&p.ID, &p.Title, &p.Slug, &p.Content, &p.Author, &p.CreatedAt)
+	id, err := nextPostID(r.Context(), s.mongo)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	slug := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.Title), " ", "-")) + "-" + strconv.FormatInt(time.Now().Unix(), 10)
+	p := Post{
+		ID:        id,
+		Title:     strings.TrimSpace(req.Title),
+		Slug:      slug,
+		Content:   strings.TrimSpace(req.Content),
+		Author:    strings.TrimSpace(req.Author),
+		CreatedAt: time.Now().UTC(),
+	}
+
+	if _, err := s.mongo.Collection("posts").InsertOne(r.Context(), p); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *Server) handleUpdatePost(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid post id")
+		return
+	}
+
+	var req struct {
+		Title   string `json:"title"`
+		Content string `json:"content"`
+		Author  string `json:"author"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Content) == "" {
+		writeError(w, http.StatusBadRequest, "title and content are required")
+		return
+	}
+	if strings.TrimSpace(req.Author) == "" {
+		req.Author = "Anonymous"
+	}
+
+	var p Post
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	err = s.mongo.Collection("posts").FindOneAndUpdate(
+		r.Context(),
+		bson.M{"id": id},
+		bson.M{"$set": bson.M{
+			"title":   strings.TrimSpace(req.Title),
+			"content": strings.TrimSpace(req.Content),
+			"author":  strings.TrimSpace(req.Author),
+		}},
+		opts,
+	).Decode(&p)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		writeError(w, http.StatusNotFound, "post not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleDeletePost(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid post id")
+		return
+	}
+
+	res, err := s.mongo.Collection("posts").DeleteOne(r.Context(), bson.M{"id": id})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if res.DeletedCount == 0 {
+		writeError(w, http.StatusNotFound, "post not found")
+		return
+	}
+
+	_, _ = s.mongo.Collection("comments").DeleteMany(r.Context(), bson.M{"post_id": id})
+	_, _ = s.mongo.Collection("page_views").DeleteMany(r.Context(), bson.M{"post_id": id})
+
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
 func (s *Server) handleGetPost(w http.ResponseWriter, r *http.Request) {
@@ -262,12 +465,8 @@ func (s *Server) handleGetPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var p Post
-	err = s.pg.QueryRowContext(
-		r.Context(),
-		"SELECT id, title, slug, content, author, created_at FROM posts WHERE id = $1",
-		id,
-	).Scan(&p.ID, &p.Title, &p.Slug, &p.Content, &p.Author, &p.CreatedAt)
-	if err == sql.ErrNoRows {
+	err = s.mongo.Collection("posts").FindOne(r.Context(), bson.M{"id": id}).Decode(&p)
+	if errors.Is(err, mongo.ErrNoDocuments) {
 		writeError(w, http.StatusNotFound, "post not found")
 		return
 	} else if err != nil {
@@ -360,9 +559,26 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		origin := r.Header.Get("Origin")
+		allowOrigin := ""
+		for _, allowed := range s.allowedOrigins {
+			if allowed == "*" {
+				allowOrigin = "*"
+				break
+			}
+			if origin != "" && strings.EqualFold(origin, allowed) {
+				allowOrigin = origin
+				break
+			}
+		}
+		if allowOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+			if allowOrigin != "*" {
+				w.Header().Set("Vary", "Origin")
+			}
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Admin-Key")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

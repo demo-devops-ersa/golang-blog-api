@@ -1,0 +1,120 @@
+name: Scan - Dependency
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Target environment name
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  dependency-scan:
+    name: Dependency Scanning (Trivy)
+    environment: ${{ inputs.environment || (github.base_ref == 'master' && 'production' || github.base_ref) || 'development' }}
+    runs-on: github-runner
+    permissions:
+      contents: read
+    env:
+      TRIVY_VERSION: "0.77.0"
+      REPORT_DIR: "reports"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Trivy & jq cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/security-bin
+          key: trivy-tools-${{ runner.os }}-${{ runner.arch }}-trivy-${{ env.TRIVY_VERSION }}
+
+      - name: Install Trivy & jq
+        run: |
+          set -euo pipefail
+          BIN_DIR="${{ runner.temp }}/security-bin"
+          mkdir -p "${BIN_DIR}" "${REPORT_DIR}"
+          echo "${BIN_DIR}" >> "$GITHUB_PATH"
+
+          ARCH=$(uname -m)
+          case "${ARCH}" in
+            x86_64|amd64)
+              TRIVY_ARCH="Linux-64bit"
+              JQ_ARCH="jq-linux-amd64"
+              ;;
+            aarch64|arm64)
+              TRIVY_ARCH="Linux-ARM64"
+              JQ_ARCH="jq-linux-arm64"
+              ;;
+            *)
+              echo "::error::Unsupported architecture: ${ARCH}"
+              exit 1
+              ;;
+          esac
+
+          if [ ! -x "${BIN_DIR}/trivy" ]; then
+            curl -sSfL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_${TRIVY_ARCH}.tar.gz" \
+              | tar -xz -C "${BIN_DIR}" trivy
+            chmod +x "${BIN_DIR}/trivy"
+          fi
+
+          if ! command -v jq >/dev/null 2>&1 && [ ! -x "${BIN_DIR}/jq" ]; then
+            curl -sSfL "https://github.com/jqlang/jq/releases/download/jq-1.7.1/${JQ_ARCH}" -o "${BIN_DIR}/jq"
+            chmod +x "${BIN_DIR}/jq"
+          fi
+
+      - name: Dependency Scanning (Trivy Vulnerability)
+        id: dep-scan
+        run: |
+          set +e
+          trivy fs \
+            --scanners vuln \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format json \
+            --output "${REPORT_DIR}/trivy-vuln-report.json" \
+            .
+          trivy fs \
+            --scanners vuln \
+            --skip-dirs reports,.scannerwork,node_modules,.next,dist,build,.dart_tool \
+            --format table \
+            --output "${REPORT_DIR}/trivy-vuln-table.txt" \
+            . || true
+
+          CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+          HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+          MEDIUM=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "MEDIUM")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+          LOW=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "LOW")] | length' "${REPORT_DIR}/trivy-vuln-report.json" 2>/dev/null || echo 0)
+
+          echo "critical=${CRITICAL}" >> "$GITHUB_OUTPUT"
+          echo "high=${HIGH}" >> "$GITHUB_OUTPUT"
+          echo "medium=${MEDIUM}" >> "$GITHUB_OUTPUT"
+          echo "low=${LOW}" >> "$GITHUB_OUTPUT"
+
+          jq -n \
+            --arg critical "${CRITICAL}" \
+            --arg high "${HIGH}" \
+            --arg medium "${MEDIUM}" \
+            --arg low "${LOW}" \
+            '{critical: $critical, high: $high, medium: $medium, low: $low}' \
+            > "${REPORT_DIR}/meta-dependency.json"
+
+      - name: Upload Dependency raw data for unified report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-raw-dependency-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.REPORT_DIR }}/
+          retention-days: 1
+
+      - name: Enforce Dependency Gate
+        if: always()
+        env:
+          VULN_CRITICAL: ${{ steps.dep-scan.outputs.critical }}
+          VULN_HIGH: ${{ steps.dep-scan.outputs.high }}
+          STRICT_GATE: ${{ vars.SECURITY_GATE_STRICT || 'false' }}
+        run: |
+          if [ "${STRICT_GATE}" = "true" ] && { [ "${VULN_CRITICAL:-0}" -gt 0 ] || [ "${VULN_HIGH:-0}" -gt 0 ]; }; then
+            echo "::error::Dependency Scanning strict gate failed (Critical: ${VULN_CRITICAL}, High: ${VULN_HIGH})."
+            exit 1
+          fi
+          echo "Dependency Scan Gate PASSED."

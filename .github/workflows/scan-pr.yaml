@@ -1,0 +1,43 @@
+name: Quality & Security Scan (PR)
+
+on:
+  pull_request:
+    branches: [development, testing, staging, master]
+
+concurrency:
+  group: scan-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan-sonarqube:
+    uses: ./.github/workflows/scan-sonarqube.yaml
+    permissions:
+      contents: read
+    secrets: inherit
+
+  scan-secret:
+    uses: ./.github/workflows/scan-secret.yaml
+    permissions:
+      contents: read
+    secrets: inherit
+
+  scan-dependency:
+    uses: ./.github/workflows/scan-dependency.yaml
+    permissions:
+      contents: read
+    secrets: inherit
+
+  scan-iac:
+    uses: ./.github/workflows/scan-iac.yaml
+    permissions:
+      contents: read
+    secrets: inherit
+
+  scan-report:
+    needs: [scan-sonarqube, scan-secret, scan-dependency, scan-iac]
+    if: always()
+    uses: ./.github/workflows/scan-report.yaml
+    permissions:
+      contents: read
+      pull-requests: write
+    secrets: inherit
