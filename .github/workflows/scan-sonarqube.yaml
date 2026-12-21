@@ -60,8 +60,8 @@ jobs:
             fi
           fi
 
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_HEAD_REF:-}" ]; then
-            RAW_BRANCH="${GITHUB_HEAD_REF}"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] || [ "${GITHUB_EVENT_NAME}" = "pull_request_target" ]; then
+            RAW_BRANCH="${GITHUB_BASE_REF:-${INPUT_ENV:-development}}"
           elif [ -n "${GITHUB_REF_NAME:-}" ]; then
             RAW_BRANCH="${GITHUB_REF_NAME}"
           elif [ -n "${INPUT_ENV:-}" ]; then
@@ -70,11 +70,7 @@ jobs:
             RAW_BRANCH="development"
           fi
 
-          if [ "${RAW_BRANCH}" = "master" ] || [ "${RAW_BRANCH}" = "main" ]; then
-            BRANCH_KEY="production"
-          else
-            BRANCH_KEY=$(printf '%s' "${RAW_BRANCH}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._:-]+/-/g; s/^-+|-+$//g')
-          fi
+          BRANCH_KEY=$(printf '%s' "${RAW_BRANCH}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._:-]+/-/g; s/^-+|-+$//g')
 
           REPO_NAME="${GITHUB_REPOSITORY##*/}"
           if [ -n "${INPUT_PROJECT_KEY}" ]; then
