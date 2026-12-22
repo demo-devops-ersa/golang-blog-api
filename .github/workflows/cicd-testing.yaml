@@ -31,7 +31,7 @@ jobs:
         id: meta
         run: |
           SHORT_SHA=$(git rev-parse --short HEAD)
-          DDMMYY=$(date -u +%d%m%y)
+          DDMMYY=$(TZ=Asia/Jakarta date +%d%m%y)
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"
           echo "image=${OWNER}/${PROJECT}" >> "$GITHUB_OUTPUT"
           echo "env_tag=${ENVIRONMENT}-${DDMMYY}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
