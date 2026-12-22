@@ -12,11 +12,15 @@ env:
   REGISTRY: ghcr.io
   PROJECT: "golang-blog-api"
   ENVIRONMENT: "testing"
+  GITOPS_REPO: "demo-devops-ersa/devops-tools-demo"
+  GITOPS_DIR: "application-directory"
 
 jobs:
   build-and-push:
     environment: testing
     runs-on: ubuntu-latest
+    outputs:
+      env_tag: ${{ steps.meta.outputs.env_tag }}
     permissions:
       contents: read
       packages: write
@@ -52,3 +56,33 @@ jobs:
             ${{ env.REGISTRY }}/${{ steps.meta.outputs.image }}:${{ env.ENVIRONMENT }}
           cache-from: type=gha,scope=${{ env.ENVIRONMENT }}
           cache-to: type=gha,mode=max,scope=${{ env.ENVIRONMENT }}
+
+  update-gitops:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GitOps repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          ref: main
+          token: ${{ secrets.GITOPS_TOKEN }}
+
+      - name: Update image tag in kustomization.yaml
+        run: |
+          KUSTOMIZE_FILE="${{ env.GITOPS_DIR }}/${{ env.PROJECT }}/overlays/${{ env.ENVIRONMENT }}/kustomization.yaml"
+          sed -i "s|newTag: .*|newTag: ${{ needs.build-and-push.outputs.env_tag }}|" "$KUSTOMIZE_FILE"
+          git diff "$KUSTOMIZE_FILE"
+
+      - name: Commit and push changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${{ env.GITOPS_DIR }}/${{ env.PROJECT }}/overlays/${{ env.ENVIRONMENT }}/kustomization.yaml"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "chore(${{ env.PROJECT }}): update ${{ env.ENVIRONMENT }} image tag to ${{ needs.build-and-push.outputs.env_tag }}"
+          git pull --rebase origin main
+          git push origin main
