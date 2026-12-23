@@ -307,14 +307,55 @@ func (s *Server) handleAdminSeed(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request) {
+type postPayload struct {
+	Title   string `json:"title"`
+	Content string `json:"content"`
+	Author  string `json:"author"`
+}
+
+func (s *Server) ensureMigrated(w http.ResponseWriter, r *http.Request) bool {
 	migrated, err := isMigrated(r.Context(), s.mongo)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return false
 	}
 	if !migrated {
 		writeError(w, http.StatusServiceUnavailable, "database not migrated yet: run migration via CLI or CMS admin page")
+		return false
+	}
+	return true
+}
+
+func parsePostPayload(w http.ResponseWriter, r *http.Request) (postPayload, bool) {
+	var req postPayload
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return postPayload{}, false
+	}
+	req.Title = strings.TrimSpace(req.Title)
+	req.Content = strings.TrimSpace(req.Content)
+	req.Author = strings.TrimSpace(req.Author)
+	if req.Title == "" || req.Content == "" {
+		writeError(w, http.StatusBadRequest, "title and content are required")
+		return postPayload{}, false
+	}
+	if req.Author == "" {
+		req.Author = "Anonymous"
+	}
+	return req, true
+}
+
+func parsePostID(w http.ResponseWriter, r *http.Request) (int, bool) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid post id")
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureMigrated(w, r) {
 		return
 	}
 
@@ -338,31 +379,13 @@ func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreatePost(w http.ResponseWriter, r *http.Request) {
-	migrated, err := isMigrated(r.Context(), s.mongo)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if !migrated {
-		writeError(w, http.StatusServiceUnavailable, "database not migrated yet: run migration via CLI or CMS admin page")
+	if !s.ensureMigrated(w, r) {
 		return
 	}
 
-	var req struct {
-		Title   string `json:"title"`
-		Content string `json:"content"`
-		Author  string `json:"author"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json payload")
+	req, ok := parsePostPayload(w, r)
+	if !ok {
 		return
-	}
-	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Content) == "" {
-		writeError(w, http.StatusBadRequest, "title and content are required")
-		return
-	}
-	if strings.TrimSpace(req.Author) == "" {
-		req.Author = "Anonymous"
 	}
 
 	id, err := nextPostID(r.Context(), s.mongo)
@@ -371,13 +394,13 @@ func (s *Server) handleCreatePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	slug := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.Title), " ", "-")) + "-" + strconv.FormatInt(time.Now().Unix(), 10)
+	slug := strings.ToLower(strings.ReplaceAll(req.Title, " ", "-")) + "-" + strconv.FormatInt(time.Now().Unix(), 10)
 	p := Post{
 		ID:        id,
-		Title:     strings.TrimSpace(req.Title),
+		Title:     req.Title,
 		Slug:      slug,
-		Content:   strings.TrimSpace(req.Content),
-		Author:    strings.TrimSpace(req.Author),
+		Content:   req.Content,
+		Author:    req.Author,
 		CreatedAt: time.Now().UTC(),
 	}
 
@@ -389,38 +412,25 @@ func (s *Server) handleCreatePost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdatePost(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid post id")
+	id, ok := parsePostID(w, r)
+	if !ok {
 		return
 	}
 
-	var req struct {
-		Title   string `json:"title"`
-		Content string `json:"content"`
-		Author  string `json:"author"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid json payload")
+	req, ok := parsePostPayload(w, r)
+	if !ok {
 		return
-	}
-	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Content) == "" {
-		writeError(w, http.StatusBadRequest, "title and content are required")
-		return
-	}
-	if strings.TrimSpace(req.Author) == "" {
-		req.Author = "Anonymous"
 	}
 
 	var p Post
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
-	err = s.mongo.Collection("posts").FindOneAndUpdate(
+	err := s.mongo.Collection("posts").FindOneAndUpdate(
 		r.Context(),
 		bson.M{"id": id},
 		bson.M{"$set": bson.M{
-			"title":   strings.TrimSpace(req.Title),
-			"content": strings.TrimSpace(req.Content),
-			"author":  strings.TrimSpace(req.Author),
+			"title":   req.Title,
+			"content": req.Content,
+			"author":  req.Author,
 		}},
 		opts,
 	).Decode(&p)
@@ -435,9 +445,8 @@ func (s *Server) handleUpdatePost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeletePost(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid post id")
+	id, ok := parsePostID(w, r)
+	if !ok {
 		return
 	}
 
@@ -458,14 +467,13 @@ func (s *Server) handleDeletePost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPost(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid post id")
+	id, ok := parsePostID(w, r)
+	if !ok {
 		return
 	}
 
 	var p Post
-	err = s.mongo.Collection("posts").FindOne(r.Context(), bson.M{"id": id}).Decode(&p)
+	err := s.mongo.Collection("posts").FindOne(r.Context(), bson.M{"id": id}).Decode(&p)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		writeError(w, http.StatusNotFound, "post not found")
 		return
@@ -507,9 +515,8 @@ func (s *Server) handleGetPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.Atoi(r.PathValue("id"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid post id")
+	id, ok := parsePostID(w, r)
+	if !ok {
 		return
 	}
 
